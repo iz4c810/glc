@@ -1,0 +1,383 @@
+#!/usr/bin/env bash
+# GLC - General Language Compiler
+# Version 0.2.1.1
+
+set -o pipefail
+
+VERSION='0.2.1.1 (BUG FIXES)'
+LANGUAGE=''
+BACKEND=''
+RUN=0
+DEBUG=0
+RELEASE=0
+VERBOSE=0
+
+FILES=()
+BACKEND_ARGS=()
+
+usage() {
+    cat <<'EOF'
+glc - General Language Compiler
+
+Usage:
+  glc -l=<language> [options] <files...> [backend-flags...]
+
+Languages:
+  c, cpp, cs, javascript, python, rust, fasm, ruby
+
+Options:
+  -l, --language LANG   Select language
+  -u, --use BACKEND     Override compiler/interpreter
+  -r, --run             Run compiled output
+  -d, --debug           Enable debug settings
+  -R, --release         Enable optimizations
+  -v, --verbose         Print executed commands
+  -V, --version         Show version
+  -h, --help            Show this help
+  --                    Pass remaining arguments to backend
+
+Examples:
+  glc -l=c hello.c -O2
+  glc -l=javascript app.js
+  glc -l=rust main.rs -r
+  glc -l=fasm boot.asm -r
+  glc -l=ruby main.rb
+EOF
+}
+
+fail() {
+    printf 'glc: error: %s\n' "$*" >&2
+    return 1
+}
+
+# Argument parsing
+while (($#)); do
+    case $1 in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+
+        -V|--version)
+            echo "glc (General Language Compiler) $VERSION"
+            exit 0
+            ;;
+
+        -l|--language)
+            (($# >= 2)) || { fail "$1 requires a language"; exit 2; }
+            LANGUAGE=$2
+            shift 2
+            ;;
+
+        -l=*|--language=*)
+            LANGUAGE=${1#*=}
+            shift
+            ;;
+
+        -u|--use)
+            (($# >= 2)) || { fail "$1 requires a backend"; exit 2; }
+            BACKEND=$2
+            shift 2
+            ;;
+
+        -u=*|--use=*)
+            BACKEND=${1#*=}
+            shift
+            ;;
+
+        -r|--run) RUN=1; shift ;;
+        -d|--debug) DEBUG=1; shift ;;
+        -R|--release) RELEASE=1; shift ;;
+        -v|--verbose) VERBOSE=1; shift ;;
+
+        --)
+            shift
+            BACKEND_ARGS+=("$@")
+            break
+            ;;
+
+        -*)
+            BACKEND_ARGS+=("$1")
+            shift
+            ;;
+
+        *)
+            FILES+=("$1")
+            shift
+            ;;
+    esac
+done
+
+((${#FILES[@]} > 0)) || {
+    usage >&2
+    exit 2
+}
+
+# Automatic language detection
+if [[ -z $LANGUAGE ]]; then
+    case ${FILES[0],,} in
+        *.c|*.h) LANGUAGE=c ;;
+        *.cc|*.cpp|*.cxx|*.hpp|*.hh|*.hxx) LANGUAGE=cpp ;;
+        *.cs|*.csproj) LANGUAGE=cs ;;
+        *.js|*.mjs|*.cjs) LANGUAGE=javascript ;;
+        *.py) LANGUAGE=python ;;
+        *.rs) LANGUAGE=rust ;;
+        *.asm|*.fasm) LANGUAGE=fasm ;;
+        *.rb) LANGUAGE=ruby ;;
+        *)
+            fail "cannot infer language from '${FILES[0]}'; use -l=<language>"
+            exit 2
+            ;;
+    esac
+fi
+
+# Backend selection
+case ${LANGUAGE,,} in
+    c)
+        LANGUAGE=c
+        DEFAULT_BACKEND=gcc
+        ;;
+    cpp|c++|cxx)
+        LANGUAGE=cpp
+        DEFAULT_BACKEND=g++
+        ;;
+    cs|csharp|c-sharp|c#)
+        LANGUAGE=cs
+        DEFAULT_BACKEND=dotnet
+        ;;
+    js|javascript)
+        LANGUAGE=javascript
+        DEFAULT_BACKEND=node
+        ;;
+    py|python|python3)
+        LANGUAGE=python
+        DEFAULT_BACKEND=python3
+        ;;
+    rs|rust)
+        LANGUAGE=rust
+        DEFAULT_BACKEND=rustc
+        ;;
+    asm|fasm)
+        LANGUAGE=fasm
+        DEFAULT_BACKEND=fasm
+        ;;
+    ruby|rb)
+        LANGUAGE=ruby
+        DEFAULT_BACKEND=ruby
+        ;;
+    *)
+        fail "unsupported language '$LANGUAGE'"
+        exit 2
+        ;;
+esac
+
+[[ -n $BACKEND ]] || BACKEND=$DEFAULT_BACKEND
+
+# Debug and release settings
+case $LANGUAGE in
+    c|cpp)
+        ((DEBUG)) && BACKEND_ARGS+=(-g -Wall -Wextra)
+        ((RELEASE)) && BACKEND_ARGS+=(-O2 -DNDEBUG)
+        ;;
+    rust)
+        ((DEBUG)) && BACKEND_ARGS+=(-C debuginfo=2)
+        ((RELEASE)) && BACKEND_ARGS+=(-C opt-level=3)
+        ;;
+esac
+
+# Safe command execution
+run_command() {
+    if ((VERBOSE)); then
+        printf '+'
+        printf ' %q' "$@"
+        printf '\n'
+    fi
+
+    "$@"
+}
+
+# Output filename
+primary_file=${FILES[0]}
+
+base_name=${primary_file##*/}
+
+if [[ $base_name == *.* ]]; then
+    output_name=${primary_file%.*}
+else
+    output_name=$primary_file
+fi
+
+# Backend dispatch
+case $LANGUAGE in
+
+    # C
+    c)
+        run_command "$BACKEND" \
+            "${FILES[@]}" \
+            -o "$output_name" \
+            "${BACKEND_ARGS[@]}" || exit $?
+
+        if ((RUN)); then
+            run_command "./$output_name" || exit $?
+        fi
+        ;;
+
+    # C++
+    cpp)
+        run_command "$BACKEND" \
+            "${FILES[@]}" \
+            -o "$output_name" \
+            "${BACKEND_ARGS[@]}" || exit $?
+
+        if ((RUN)); then
+            run_command "./$output_name" || exit $?
+        fi
+        ;;
+
+    # C#
+    cs)
+        if [[ $BACKEND == mcs ]]; then
+            output_file="$output_name.exe"
+
+            run_command "$BACKEND" \
+                "${FILES[@]}" \
+                "-out:$output_file" \
+                "${BACKEND_ARGS[@]}" || exit $?
+
+            if ((RUN)); then
+                run_command mono "$output_file" || exit $?
+            fi
+        else
+            command -v "$BACKEND" >/dev/null 2>&1 || {
+                fail "backend '$BACKEND' not found"
+                exit 127
+            }
+
+            sdk_version=$(dotnet --version 2>/dev/null) || {
+                fail 'could not determine installed .NET SDK version'
+                exit 1
+            }
+
+            sdk_major=${sdk_version%%.*}
+
+            [[ $sdk_major =~ ^[0-9]+$ ]] || {
+                fail "unrecognized .NET SDK version '$sdk_version'"
+                exit 1
+            }
+
+            tmp_dir=$(mktemp -d) || exit 1
+
+            cleanup() {
+                rm -rf -- "$tmp_dir"
+            }
+
+            trap cleanup EXIT
+
+            for source in "${FILES[@]}"; do
+                cp -- "$source" "$tmp_dir/" || exit 1
+            done
+
+            cat > "$tmp_dir/app.csproj" <<EOF
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net${sdk_major}.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+</Project>
+EOF
+
+            configuration=Debug
+            ((RELEASE)) && configuration=Release
+            ((DEBUG)) && configuration=Debug
+
+            output_dir="$PWD/$output_name"
+
+            run_command "$BACKEND" build \
+                "$tmp_dir/app.csproj" \
+                -o "$output_dir" \
+                --nologo \
+                --configuration "$configuration" \
+                "${BACKEND_ARGS[@]}" || exit $?
+
+            if ((RUN)); then
+                run_command "$BACKEND" "$output_dir/app.dll" || exit $?
+            fi
+        fi
+        ;;
+
+    # JavaScript
+    javascript)
+        ((${#FILES[@]} == 1)) || {
+            fail 'JavaScript expects one entry-point file'
+            exit 2
+        }
+
+        run_command "$BACKEND" \
+            "${FILES[0]}" \
+            "${BACKEND_ARGS[@]}"
+
+        exit $?
+        ;;
+
+    # Python
+    python)
+        ((${#FILES[@]} == 1)) || {
+            fail 'Python expects one script file'
+            exit 2
+        }
+
+        run_command "$BACKEND" \
+            "${FILES[0]}" \
+            "${BACKEND_ARGS[@]}"
+
+        exit $?
+        ;;
+
+    # Rust
+    rust)
+        ((${#FILES[@]} == 1)) || {
+            fail 'rustc expects one crate entry-point file'
+            exit 2
+        }
+
+        run_command "$BACKEND" \
+            "${FILES[0]}" \
+            -o "$output_name" \
+            "${BACKEND_ARGS[@]}" || exit $?
+
+        if ((RUN)); then
+            run_command "./$output_name" || exit $?
+        fi
+        ;;
+
+    # FASM
+    fasm)
+        ((${#FILES[@]} == 1)) || {
+            fail 'FASM expects one source file'
+            exit 2
+        }
+
+        run_command "$BACKEND" \
+            "${FILES[0]}" \
+            "$output_name" \
+            "${BACKEND_ARGS[@]}" || exit $?
+
+        if ((RUN)); then
+            run_command "./$output_name" || exit $?
+        fi
+        ;;
+    # Ruby
+    ruby)
+        ((${#FILES[@]} == 1)) || {
+            fail 'Ruby expects one entry-point file'
+            exit 2
+        }
+
+        run_command "$BACKEND" \
+            "${FILES[0]}" \
+            "${BACKEND_ARGS[@]}"
+
+        exit $?
+        ;;
+esac
